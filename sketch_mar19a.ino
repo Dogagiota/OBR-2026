@@ -1,0 +1,238 @@
+#include <Wire.h>
+#include "Adafruit_TCS34725.h"
+
+#define PCA_ADDR 0x70
+
+// ===== PINOS MOTOR (PONTE H L298N) =====
+// PWM deve ser feito nos pinos IN pois os EN estão ligados no 3.3V
+const int IN1 = 9;  // Motor Direito Frente
+const int IN2 = 8;  // Motor Direito Trás
+const int IN3 = 10; // Motor Esquerdo Frente
+const int IN4 = 11; // Motor Esquerdo Trás
+
+// ===== CONFIGURAÇÕES PID =====
+float Kp = 1.0;  // Mais força nas correções
+float Ki = 0.0;  
+float Kd = 0.6;  // Mais amortecimento para o novo Kp
+
+int velocidadeBase = 150; 
+int maxPWM = 255;
+int minPWM = 130; // Torque forte para motores TT amarelos
+
+float erroAnterior = 0;
+float integral = 0;
+
+// ===== SENSORES TCS34725 =====
+Adafruit_TCS34725 tcs = Adafruit_TCS34725(
+  TCS34725_INTEGRATIONTIME_2_4MS, // Ultra rápido
+  TCS34725_GAIN_16X              // Sensibilidade aumentada para 16X
+);
+
+uint16_t vBranco[4]; // Valores lidos no branco
+uint16_t vPreto[4];  // Valores lidos no preto
+uint16_t limiar[4];  // Ponto médio calculado
+bool sensorOK[4];
+
+void selectChannel(uint8_t canal) {
+  Wire.beginTransmission(PCA_ADDR);
+  Wire.write(1 << canal);
+  Wire.endTransmission();
+}
+
+uint16_t rawR[4], rawG[4], rawB[4], rawC[4];
+
+// Função de leitura ultra-rápida via I2C direto (pula o delay(3) da Adafruit)
+uint16_t lerRegistrador16(uint8_t canal, uint8_t reg) {
+  selectChannel(canal);
+  Wire.beginTransmission(0x29);
+  Wire.write(0xA0 | reg); // Auto-increment para ler Low e High
+  if (Wire.endTransmission() != 0) return 0;
+  
+  Wire.requestFrom(0x29, (uint8_t)2);
+  if (Wire.available() < 2) return 0;
+  uint16_t low = Wire.read();
+  uint16_t high = Wire.read();
+  return (high << 8) | low;
+}
+
+void lerSensoresC() {
+  for (int i = 0; i < 4; i++) {
+    if (sensorOK[i]) {
+      rawC[i] = lerRegistrador16(i, 0x14); // 0x14 = CDATAL
+    } else {
+      rawC[i] = 0;
+    }
+  }
+}
+
+void lerSensoresRGB() {
+  for (int i = 0; i < 4; i++) {
+    if (sensorOK[i]) {
+      // Lendo R, G, B de uma vez (Registradores 0x16, 0x18, 0x1A)
+      rawR[i] = lerRegistrador16(i, 0x16);
+      rawG[i] = lerRegistrador16(i, 0x18);
+      rawB[i] = lerRegistrador16(i, 0x1A);
+    }
+  }
+}
+
+uint32_t getSumRGB(int i) {
+  return (uint32_t)rawR[i] + rawG[i] + rawB[i];
+}
+
+void calibrar() {
+  Serial.println("Calibrando... Passe os sensores sobre o BRANCO agora.");
+  delay(2000);
+  lerSensoresC();
+  for (int i = 0; i < 4; i++) vBranco[i] = rawC[i];
+  
+  Serial.println("Calibrando... Passe os sensores sobre o PRETO agora.");
+  delay(3000);
+  lerSensoresC();
+  for (int i = 0; i < 4; i++) vPreto[i] = rawC[i];
+
+  for (int i = 0; i < 4; i++) {
+    // Calculamos o limiar tendendo ao branco (70% branco + 30% preto)
+    // Isso torna a detecção de "meio-termo" mais sensível ao preto
+    limiar[i] = (vBranco[i] * 7 + vPreto[i] * 3) / 10;
+    Serial.print("Sensor "); Serial.print(i);
+    Serial.print(" | B: "); Serial.print(vBranco[i]);
+    Serial.print(" | P: "); Serial.print(vPreto[i]);
+    Serial.print(" | Limiar: "); Serial.println(limiar[i]);
+  }
+  Serial.println("Calibração concluída!");
+}
+
+void setup() {
+  Serial.begin(115200);
+  Wire.begin();
+  Wire.setClock(400000); // barramento I2C a 400kHz (mais rápido)
+
+  for (int i = 0; i < 4; i++) {
+    selectChannel(i);
+    sensorOK[i] = tcs.begin();
+    if (!sensorOK[i]) {
+      Serial.print("Erro no sensor "); Serial.println(i);
+    }
+    delay(50);
+  }
+
+  pinMode(IN1, OUTPUT);
+  pinMode(IN2, OUTPUT);
+  pinMode(IN3, OUTPUT);
+  pinMode(IN4, OUTPUT);
+  pinMode(13, OUTPUT); // LED Interno para sinalização
+
+  calibrar();
+}
+
+// ===== CONTROLE DE MOTORES =====
+
+void moverMotores(int vEsq, int vDir) {
+  // Motor Esquerdo
+  if (vEsq > 0) {
+    analogWrite(IN3, constrain(vEsq, minPWM, maxPWM));
+    digitalWrite(IN4, LOW);
+  } else if (vEsq < 0) {
+    digitalWrite(IN3, LOW);
+    analogWrite(IN4, constrain(abs(vEsq), minPWM, maxPWM));
+  } else {
+    digitalWrite(IN3, LOW);
+    digitalWrite(IN4, LOW);
+  }
+
+  // Motor Direito
+  if (vDir > 0) {
+    analogWrite(IN1, constrain(vDir, minPWM, maxPWM));
+    digitalWrite(IN2, LOW);
+  } else if (vDir < 0) {
+    digitalWrite(IN1, LOW);
+    analogWrite(IN2, constrain(abs(vDir), minPWM, maxPWM));
+  } else {
+    digitalWrite(IN1, LOW);
+    digitalWrite(IN2, LOW);
+  }
+}
+
+void loop() {
+  lerSensoresC(); // Leitura rápida (apenas Clear)
+  bool s[4];
+  int somaSensores = 0;
+  float erro = 0;
+
+  for (int i = 0; i < 4; i++) {
+    s[i] = (rawC[i] < limiar[i]);
+    if (s[i]) somaSensores++;
+  }
+
+  // ===== LÓGICA DE INTERSEÇÃO (Triggered by s1+s2) =====
+  if (s[1] && s[2]) {
+    if (s[0] && s[3]) {
+      // 4 sensores no preto: Apenas pisca o LED e continua o PID normalmente
+      digitalWrite(13, HIGH);
+      delay(2);
+      digitalWrite(13, LOW);
+      // Removido o delay(500) para não perder a linha
+    } 
+    else if (s[0]) {
+      moverMotores(-180, 210);
+      return;
+    } 
+    else if (s[3]) {
+      moverMotores(210, -180);
+      return;
+    } 
+    else {
+      // Apenas os do meio pretos. Lê RGB agora que é necessário.
+      lerSensoresRGB(); 
+      uint32_t dark0 = getSumRGB(0);
+      uint32_t dark3 = getSumRGB(3);
+      
+      if (dark0 < dark3) {
+        moverMotores(velocidadeBase - 30, velocidadeBase + 30);
+      } else if (dark3 < dark0) {
+        moverMotores(velocidadeBase + 30, velocidadeBase - 30);
+      } else {
+        moverMotores(velocidadeBase, velocidadeBase);
+      }
+      return;
+    }
+  }
+
+  // ===== PID TRADICIONAL (Caso não seja interseção do meio) =====
+  if (somaSensores > 0) {
+    // Zona Morta (Deadzone): evita tremedeira se a diferença entre os centrais for pequena
+    if (s[1] && s[2] && abs((int)rawC[1] - (int)rawC[2]) < 20) {
+      erro = 0;
+    } else {
+      erro = (s[0] * -3.0 + s[1] * -1.0 + s[2] * 1.0 + s[3] * 3.0) / somaSensores;
+    }
+  } else {
+    // Se perdeu a linha, tenta girar bruscamente para o lado do último erro
+    if (erroAnterior > 0) erro = 5; else erro = -5;
+  }
+
+  // PID
+  float P = erro * Kp;
+  integral += erro;
+  float I = integral * Ki;
+  float D = (erro - erroAnterior) * Kd;
+  float correcao = P + I + D;
+
+  int vEsq = velocidadeBase + correcao;
+  int vDir = velocidadeBase - correcao;
+
+  // Lógica Especial: Curvas de 90 graus (OBR)
+  // Se s0 detecta e o robô está muito fora, força giro
+  if (s[0] && !s[2] && !s[3]) { // Só extremo esquerdo
+    moverMotores(-180, 210); // Giro brusco acelerado para esquerda
+  } 
+  else if (s[3] && !s[0] && !s[1]) { // Só extremo direito
+    moverMotores(210, -180); // Giro brusco acelerado para direita
+  }
+  else {
+    moverMotores(vEsq, vDir);
+  }
+
+  erroAnterior = erro;
+}
