@@ -11,21 +11,21 @@ const int IN3 = 10; // Motor Esquerdo Frente
 const int IN4 = 11; // Motor Esquerdo Trás
 
 // ===== CONFIGURAÇÕES PID =====
-float Kp = 1.0;  // Mais força nas correções
+float Kp = 50.0;  // Aumentado significativamente para curvas rápidas
 float Ki = 0.0;  
-float Kd = 0.6;  // Mais amortecimento para o novo Kp
+float Kd = 30.0;  // Aumentado para compensar o Kp alto
 
-int velocidadeBase = 150; 
+int velocidadeBase = 200; // Mais rápido conforme pedido
 int maxPWM = 255;
-int minPWM = 130; // Torque forte para motores TT amarelos
+int minPWM = 80;  // Permite reduções maiores para curvas fechadas
 
 float erroAnterior = 0;
 float integral = 0;
 
 // ===== SENSORES TCS34725 =====
 Adafruit_TCS34725 tcs = Adafruit_TCS34725(
-  TCS34725_INTEGRATIONTIME_2_4MS, // Ultra rápido
-  TCS34725_GAIN_16X              // Sensibilidade aumentada para 16X
+  TCS34725_INTEGRATIONTIME_2_4MS, // Ultra rápido (mínimo possível)
+  TCS34725_GAIN_60X              // Ganho máximo para compensar a velocidade
 );
 
 uint16_t vBranco[4]; // Valores lidos no branco
@@ -48,7 +48,7 @@ uint16_t lerRegistrador16(uint8_t canal, uint8_t reg) {
   Wire.write(0xA0 | reg); // Auto-increment para ler Low e High
   if (Wire.endTransmission() != 0) return 0;
   
-  Wire.requestFrom(0x29, (uint8_t)2);
+  Wire.requestFrom((uint8_t)0x29, (uint8_t)2);
   if (Wire.available() < 2) return 0;
   uint16_t low = Wire.read();
   uint16_t high = Wire.read();
@@ -155,61 +155,67 @@ void moverMotores(int vEsq, int vDir) {
 }
 
 void loop() {
-  lerSensoresC(); // Leitura rápida (apenas Clear)
+  lerSensoresC();   // Leitura rápida (Clear) para o PID
+  lerSensoresRGB(); // Leitura das cores (RGB) para debug e curvas
   bool s[4];
   int somaSensores = 0;
   float erro = 0;
 
   for (int i = 0; i < 4; i++) {
-    s[i] = (rawC[i] < limiar[i]);
+    // Novo critério: R <= 300, G <= 300 e B <= 250
+    s[i] = (rawR[i] <= 300 && rawG[i] <= 300 && rawB[i] <= 250);
     if (s[i]) somaSensores++;
   }
 
-  // ===== LÓGICA DE INTERSEÇÃO (Triggered by s1+s2) =====
-  if (s[1] && s[2]) {
-    if (s[0] && s[3]) {
-      // 4 sensores no preto: Apenas pisca o LED e continua o PID normalmente
-      digitalWrite(13, HIGH);
-      delay(2);
-      digitalWrite(13, LOW);
-      // Removido o delay(500) para não perder a linha
-    } 
-    else if (s[0]) {
-      moverMotores(-180, 210);
-      return;
-    } 
-    else if (s[3]) {
-      moverMotores(210, -180);
-      return;
-    } 
-    else {
-      // Apenas os do meio pretos. Lê RGB agora que é necessário.
-      lerSensoresRGB(); 
-      uint32_t dark0 = getSumRGB(0);
-      uint32_t dark3 = getSumRGB(3);
-      
-      if (dark0 < dark3) {
-        moverMotores(velocidadeBase - 30, velocidadeBase + 30);
-      } else if (dark3 < dark0) {
-        moverMotores(velocidadeBase + 30, velocidadeBase - 30);
-      } else {
-        moverMotores(velocidadeBase, velocidadeBase);
-      }
-      return;
-    }
+  // ===== LÓGICA DE CURVAS BRUSCAS E INTERSEÇÕES =====
+  
+  // Se os dois da direita pegarem (ou só o extremo direito)
+  if (s[3] && s[2]) {
+     moverMotores(220, -180); // Giro Tank para Direita
+     return;
+  }
+  // Se os dois da esquerda pegarem (ou só o extremo esquerdo)
+  else if (s[0] && s[1]) {
+     moverMotores(-180, 220); // Giro Tank para Esquerda
+     return;
+  }
+  // Caso especial: linha no extremo esquerdo (perda iminente)
+  else if (s[0]) {
+     moverMotores(-180, 180);
+     return;
+  }
+  // Caso especial: linha no extremo direito (perda iminente)
+  else if (s[3]) {
+     moverMotores(180, -180);
+     return;
+  }
+  // Interseção completa (todos pretos ou meio pretos)
+  else if (s[1] && s[2]) {
+     // Apenas segue reto ou trata como PID normal
+     // (Podemos adicionar detecção de verde aqui futuramente)
   }
 
-  // ===== PID TRADICIONAL (Caso não seja interseção do meio) =====
+  // Debug dos sensores (Mostra RGB)
+  for (int i = 0; i < 4; i++) {
+    Serial.print("S"); Serial.print(i); Serial.print(":");
+    Serial.print(" R:"); Serial.print(rawR[i]);
+    Serial.print(" G:"); Serial.print(rawG[i]);
+    Serial.print(" B:"); Serial.print(rawB[i]);
+    Serial.print(s[i] ? " [B] " : " [W] ");
+  }
+  Serial.print("| Erro:"); Serial.println(erro);
+
+  // PID TRADICIONAL
   if (somaSensores > 0) {
-    // Zona Morta (Deadzone): evita tremedeira se a diferença entre os centrais for pequena
-    if (s[1] && s[2] && abs((int)rawC[1] - (int)rawC[2]) < 20) {
-      erro = 0;
-    } else {
-      erro = (s[0] * -3.0 + s[1] * -1.0 + s[2] * 1.0 + s[3] * 3.0) / somaSensores;
-    }
+    // Cálculo do erro (Pesos aumentados para os do meio serem mais "brutos")
+    erro = (s[0] * -4.0 + s[1] * -2.0 + s[2] * 2.0 + s[3] * 4.0) / somaSensores;
   } else {
-    // Se perdeu a linha, tenta girar bruscamente para o lado do último erro
-    if (erroAnterior > 0) erro = 5; else erro = -5;
+    // Se perdeu a linha, sustenta o último erro para girar e achar
+    if (abs(erroAnterior) > 0.1) {
+       erro = (erroAnterior > 0) ? 4.0 : -4.0;
+    } else {
+       erro = 0;
+    }
   }
 
   // PID
